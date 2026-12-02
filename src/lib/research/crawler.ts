@@ -105,8 +105,14 @@ export async function crawlCompanyWebsite(website: string | null, request = requ
   if (!website) return { sources: [], note: 'Sin web: ficha basada únicamente en los datos registrados en el CRM.' };
   // Explicit offline E2E mode: all website requests are replaced, including research fixtures.
   if (process.env.E2E_WEBSITE_MOCK === '1' && request === requestPage) {
-    if (website !== 'https://completar.example.invalid') return { sources: [], note: 'Web omitida en la prueba sin red.' };
-    request = async url => ({ status: url.pathname === '/robots.txt' ? 404 : 200, text: '<title>[SIMULADA] Web propia</title><a href="mailto:info@completar.example.invalid">Email corporativo</a>' });
+    const fixture = new URL(website).searchParams.get('fixture');
+    if (fixture && /^empresa-[a-f0-9]+\.example\.invalid$/.test(new URL(website).hostname)) {
+      request = async url => ({ status: url.pathname === '/robots.txt' ? 404 : 200, text: `<title>${fixture.replace(/[<>&]/g, '')}</title><p>Servicios corporativos y atención a empresas. Contacto y actividad comercial.</p>` });
+    } else if (new URL(website).hostname.endsWith('.fase19.example.invalid')) {
+      const other = new URL(website).hostname.startsWith('otra.');
+      request = async url => ({ status: url.pathname === '/robots.txt' ? 404 : 200, text: `<title>${other ? 'Ferretería Remota Incompatible' : '[SIMULADA] Fase19 coincide'}</title><p>Actividad comercial y servicios a empresas. Información corporativa de nuestra organización.</p>` });
+    } else if (website !== 'https://completar.example.invalid') return { sources: [], note: 'Web omitida en la prueba sin red.' };
+    else request = async url => ({ status: url.pathname === '/robots.txt' ? 404 : 200, text: '<title>[SIMULADA] Web propia</title><a href="mailto:info@completar.example.invalid">Email corporativo</a>' });
   }
   const deadline = Date.now() + Math.min(options.budgetMs ?? 30_000, 30_000);
   const boundedRequest: typeof requestPage = (url, origin) => withinBudget(signal => request(url, origin, options.signal ? AbortSignal.any([signal, options.signal]) : signal), deadline - Date.now());

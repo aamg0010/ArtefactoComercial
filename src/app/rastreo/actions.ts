@@ -2,6 +2,9 @@
 import { auth } from '@/auth';
 import { prisma } from '@/lib/prisma';
 import { profileErrorMessage, profileSchema, type ProfileDraft } from '@/lib/prospecting/profiles';
+import { startCompanyJob, isCompanyJobRunning } from '@/lib/jobs/company-jobs';
+import { verifyPendingCompanies } from '@/lib/prospecting/verification';
+import { rescueRejected } from '@/lib/prospecting/service';
 import { runProspecting } from '@/lib/prospecting/service';
 import { csvCandidates } from '@/lib/sources/csv';
 import { Prisma } from '@prisma/client';
@@ -17,15 +20,18 @@ const safeId = z.string().trim().min(1).max(191).regex(/^[\w-]+$/);
 export async function prospectingAction(form: FormData) {
   const session = await auth();
   if (!session?.user?.id || session.user.role === 'DIRECTOR') throw new Error('No autorizado');
-  const action = z.enum(['save', 'toggle', 'run', 'delete']).parse(form.get('action'));
+  const action = z.enum(['save', 'toggle', 'run', 'delete', 'verify-pending', 'rescue']).parse(form.get('action'));
   let failed = false;
   let detail = '';
-  let runIds: string[] = [];
   let draft: ProfileDraft | undefined;
   const rawId = String(form.get('profileId') ?? '');
   try {
     const id = rawId ? safeId.parse(rawId) : '';
-    if (action === 'save') {
+    if (action === 'verify-pending') {
+      startCompanyJob('pending-verification', 'pending', session.user.id, signal => verifyPendingCompanies(prisma, signal));
+    } else if (action === 'rescue') {
+      await rescueRejected(prisma, safeId.parse(form.get('runId')), z.coerce.number().int().min(0).max(999).parse(form.get('index')));
+    } else if (action === 'save') {
       const sources = [...new Set(form.getAll('sources').map(String))];
       draft = { name: String(form.get('name') ?? ''), country: String(form.get('country') ?? ''), provinces: list(form, 'provinces'), comarcas: list(form, 'comarcas'),
         municipalities: list(form, 'municipalities'), keywords: list(form, 'keywords'), cnaeCodes: list(form, 'cnaeCodes'), productLine: String(form.get('productLine') ?? ''),
@@ -46,6 +52,7 @@ export async function prospectingAction(form: FormData) {
       if (form.get('confirmDelete') !== 'on') throw new Error('DELETE_NOT_CONFIRMED');
       const profile = await prisma.searchProfile.findUnique({ where: { id }, include: { _count: { select: { runs: true } } } });
       if (profile) {
+        if (isCompanyJobRunning('prospecting', id)) throw new Error('PROFILE_RUNNING');
         if (await prisma.sourceRun.count({ where: { profileId: id, finishedAt: null, startedAt: { gt: new Date(Date.now() - 30 * 60_000) } } })) throw new Error('PROFILE_RUNNING');
         // Las empresas encontradas se conservan: Company.discoveryRun pasa a null (onDelete: SetNull) y las ejecuciones se borran en cascada.
         await prisma.$transaction([
@@ -55,7 +62,8 @@ export async function prospectingAction(form: FormData) {
       }
     } else {
       if (!id) throw new Error('Falta perfil');
-      runIds = (await runProspecting(id, { db: prisma })).map(run => run.id);
+      await prisma.searchProfile.findFirstOrThrow({ where: { id, active: true } });
+      startCompanyJob('prospecting', id, session.user.id, async signal => { const runs = await runProspecting(id, { db: prisma, signal }); return { version: runs.length }; }, { timeoutMs: 200_000 });
     }
     if (action !== 'delete') await prisma.auditLog.create({ data: { userId: session.user.id, entityType: 'SearchProfile', entityId: id || 'new', action: action.toUpperCase() } });
   } catch (error) { failed = true; detail = profileErrorMessage(error); }
@@ -67,6 +75,6 @@ export async function prospectingAction(form: FormData) {
   revalidatePath('/rastreo'); revalidatePath('/');
   // Tras «Ejecutar ahora» la página muestra el resumen de esa ejecución.
   const params = new URLSearchParams(failed ? { error: '1', ...(detail ? { detalle: detail.slice(0, 400) } : {}) } : { done: action });
-  if (runIds.length) params.set('ejecucion', runIds.join(','));
+  if (action === 'run' && !failed) params.set('perfil', rawId);
   redirect(`/rastreo?${params.toString()}${failed && action === 'save' ? '#nuevo-perfil' : ''}`);
 }

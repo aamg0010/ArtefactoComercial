@@ -1,3 +1,4 @@
+import { verificationText } from '@/lib/prospecting/verification';
 import type { SourceRun } from '@prisma/client';
 
 /** Palabras clave que OpenStreetMap reconoce como tipo de negocio (ver osmTagFilters). */
@@ -12,8 +13,8 @@ export function ConsejosPerfil() {
       <li><b>Provincia oficial</b> (<i>Teruel</i>, <i>Zaragoza</i>). Si todos los municipios son de la misma provincia, pon solo esa: cada provincia de más multiplica las búsquedas.</li>
       <li><b>Comarcas</b>: solo sirven para clasificar las empresas, no filtran la búsqueda. Déjalo vacío o pon la comarca real; no escribas «Todas».</li>
       <li><b>Sector / palabras clave concretas.</b> Estas OpenStreetMap las entiende como tipo de negocio: {reconocidas.join(' · ')}. Además, cada palabra se busca en el nombre del negocio (p. ej. <i>cárnica</i>, <i>transportes</i>, <i>piensos</i>). Evita palabras genéricas como «Industrias» o «Empresas»: traen cualquier comercio y llenan la lista de ruido.</li>
-      <li><b>Máximo de resultados</b>: empieza con 10–20, revisa la calidad y amplía si merece la pena.</li>
-      <li><b>Fuentes</b>: OpenStreetMap es gratuito y público, pero a veces le faltan web o teléfono. Google Places es más completo (necesita clave) y sus empresas quedan pendientes de aceptar. CSV, si tienes un listado propio.</li>
+      <li><b>Máximo de resultados</b>: cuenta solo nuevas empresas verificadas. Se evalúan hasta 5 × ese máximo (tope 1.000 candidatas), 9 segundos por web y 180 segundos por perfil; cada fuente dispone de hasta 60 segundos. Si no alcanza, se muestra lo comprobado sin rellenar con dudosas.</li>
+      <li><b>Fuentes</b>: OpenStreetMap es gratuito y público, pero a veces le faltan web o teléfono. Google Places necesita clave; de Google solo se guarda el identificador y nuestro veredicto. Todas las empresas nuevas, de cualquier fuente, quedan pendientes de aceptar. CSV, si tienes un listado propio.</li>
       <li><b>eInforma</b> busca cada palabra clave en la <b>razón social</b> de todas las empresas de España y se queda con las de tus provincias (no filtra por municipio ni por CNAE). Funciona mejor con palabras que suelen estar en el nombre: <i>almazara, cooperativa, bodega, cárnica, transportes, construcciones</i>. Las empresas entran con el municipio «por verificar»; búscalas también en Google o investígalas para completarlas. Buscar no gasta saldo de eInforma.</li>
       <li><b>RUES (Colombia)</b> usa los datos abiertos de las cámaras de comercio: sociedades y entidades activas que han renovado la matrícula este año o el anterior (nunca personas naturales). En <i>Provincias</i> pon el <b>departamento</b> (<i>Antioquia; Córdoba</i>) o la ciudad sede de la cámara (<i>Montería</i>): el RUES abierto no trae municipio, así que las empresas entran con el municipio «por verificar». Busca por <b>código CIIU</b> (p. ej. <i>0141</i> ganado bovino, <i>0144</i> porcino, <i>0145</i> avícola, <i>1011</i> cárnicos, <i>1040</i> lácteos) o por palabras de la razón social (<i>ganadera, agropecuaria, hacienda</i>). Cada ejecución trae empresas nuevas, sin repetir las que ya trajo.</li>
       <li><b>Códigos CNAE / CIIU</b>: en España todavía no filtran la búsqueda (úsalos como referencia); en Colombia los usa el RUES. Con 2 dígitos abarcas todo el grupo (<i>01</i> = agricultura y ganadería).</li>
@@ -23,6 +24,8 @@ export function ConsejosPerfil() {
 }
 
 const explicaciones: [RegExp, string][] = [
+  [/^CANDIDATE_LIMIT$/, 'Se alcanzó el límite de candidatas (5 × el máximo). Las dudosas no completan el cupo de verificadas.'],
+  [/^RUN_TIME_LIMIT$/, 'Se agotó el presupuesto de 180 segundos del perfil; se conserva únicamente lo evaluado.'],
   [/^OVERPASS_(HTTP_(429|50\d)|NETWORK_ERROR)$/, 'OpenStreetMap está saturado o no responde (se probaron varios servidores). Vuelve a ejecutar en unos minutos.'],
   [/^OVERPASS_RESPONSE_INVALID$/, 'OpenStreetMap devolvió una respuesta no válida. Revisa el municipio y la provincia y vuelve a intentarlo.'],
   [/^OVERPASS_HTTP_/, 'OpenStreetMap rechazó la búsqueda. Revisa que los nombres no tengan caracteres raros.'],
@@ -46,7 +49,11 @@ export function ResumenEjecucion({ runs }: { runs: (SourceRun & { profile: { nam
     <h2 className="text-lg font-semibold">Resultado de la búsqueda</h2>
     {runs.map(run => {
       const errores = [...new Set((run.errorCodes as string[] | null) ?? [])];
+      const matches = Array.isArray(run.matches) ? run.matches as { verificationStatus?: string; verificationReasons?: string[] }[] : [];
+      const reasons = matches.filter(match => match.verificationStatus === 'REJECTED').flatMap(match => match.verificationReasons ?? []);
       return <div key={run.id} className="mt-2">
+        <p>{run.candidates} candidatas evaluadas · Verificadas {matches.filter(match => match.verificationStatus === 'VERIFIED').length} · Dudosas {matches.filter(match => match.verificationStatus === 'DOUBTFUL').length} · Descartadas {matches.filter(match => match.verificationStatus === 'REJECTED').length}</p>
+        <ul>{[...new Set(reasons)].map(reason => <li key={reason}>{verificationText([reason])}: {reasons.filter(value => value === reason).length}</li>)}</ul>
         <p><b>{run.profile.name}</b>: {run.candidates} encontradas · <b>{run.created} nuevas</b> · {run.duplicates} ya estaban · {run.suppressed} dadas de baja.</p>
         {run.created > 0 && <p className="text-sm">Las nuevas aparecen abajo, en «Detectadas hoy».</p>}
         {!run.candidates && !errores.length && <p className="text-sm">No se encontró ninguna empresa con estos criterios. Revisa los consejos: nombres oficiales de municipio y provincia, y palabras clave más concretas.</p>}

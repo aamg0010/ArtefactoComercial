@@ -13,7 +13,7 @@ import { setCompanyCadenceStatus } from './lib/cadence';
 import { isSafeTestDatabase } from './lib/test-database';
 import { completeTask } from './lib/tasks';
 import prospects from '../data/prospectos.json';
-import { runProspecting } from './lib/prospecting/service';
+import { runProspecting as runProspectingReal, rescueRejected } from './lib/prospecting/service';
 import { sourceAdapter } from './lib/sources';
 import type { CandidateCompany, SourceAdapter } from './lib/sources/types';
 import { OpenStreetMapAdapter, OverpassGate, DatabaseOverpassGate, osmAttribution } from './lib/sources/openstreetmap';
@@ -21,6 +21,7 @@ import { acceptCompany, prepareAcceptance, discardCompany } from './lib/prospect
 import { runResearchBatch } from './lib/research/batch';
 import { isSuppressed } from './lib/suppression';
 
+const runProspecting: typeof runProspectingReal = (id, options = {}) => runProspectingReal(id, { crawl: async () => ({ sources: [{ id: 'web-1', url: 'https://fixture.invalid', date: new Date().toISOString(), text: 'Servicios empresariales para clientes del municipio de Alcañiz. Información corporativa contrastada.' }], note: 'Fixture sin red' }), ...options });
 const run = promisify(execFile);
 const url = process.env.TEST_DATABASE_URL;
 const enabled = isSafeTestDatabase(url, process.env.DATABASE_URL);
@@ -377,14 +378,14 @@ describe.runIf(enabled)('integración sobre base aislada', () => {
     const [run] = await runProspecting(profile.id, { db, adapters: { openstreetmap: osmFixture() } });
     expect(run).toMatchObject({ created: 1, errors: 0 });
     const company = await db.company.findFirstOrThrow({ where: { discoveryRunId: run.id }, include: { sourceIdentities: true } });
-    expect(company).toMatchObject({ name: 'Taller Común S.L.', website: 'https://taller.example.test/', email: 'info@taller.example.test', acceptanceStatus: 'ACCEPTED' });
+    expect(company).toMatchObject({ name: 'Taller Común S.L.', website: 'https://taller.example.test/', email: 'info@taller.example.test', acceptanceStatus: 'PENDING' });
     expect(company.sourceDetail).toContain(osmAttribution); expect(company.sourceIdentities[0]).toMatchObject({ source: 'openstreetmap', sourceRef: 'way/321', attribution: osmAttribution });
     expect(await db.task.count({ where: { companyId: company.id } })).toBe(0);
   });
   it.each(['domain', 'phone', 'name'] as const)('OSM y Google coincidentes por %s dejan una sola empresa y dos fuentes', async kind => {
     const profile = await prospectingProfile();
     await db.searchProfile.update({ where: { id: profile.id }, data: { sources: ['google-places', 'openstreetmap'] } });
-    const candidate: CandidateCompany = { name: kind === 'name' ? 'TALLER COMUN Sociedad Limitada' : 'Otra denominación Google', city: kind === 'name' ? 'ALCANIZ' : 'Caspe', province: 'Teruel', country: 'ES', address: null, website: kind === 'domain' ? 'https://www.taller.example.test' : null, corporatePhone: kind === 'phone' ? '+34 978 000 111' : null, category: '', source: 'google-places', sourceRef: `google-${kind}`, sourceUrl: null, simulated: false };
+    const candidate: CandidateCompany = { name: kind === 'name' ? 'TALLER COMUN Sociedad Limitada' : 'Otra denominación Google', city: kind === 'name' ? 'ALCANIZ' : 'Caspe', province: 'Teruel', country: 'ES', address: null, website: kind === 'domain' ? 'https://www.taller.example.test' : null, corporatePhone: kind === 'phone' ? '+34 978 000 111' : '978111222', category: '', source: 'google-places', sourceRef: `google-${kind}`, sourceUrl: null, simulated: false };
     const [run] = await runProspecting(profile.id, { db, adapters: { openstreetmap: osmFixture(), 'google-places': { id: 'google-places', search: async () => [candidate] } } });
     expect(run).toMatchObject({ created: 1, duplicates: 1, errors: 0 });
     const rows = await db.company.findMany({ where: { discoveryRunId: run.id }, include: { sourceIdentities: true } });
@@ -398,7 +399,7 @@ describe.runIf(enabled)('integración sobre base aislada', () => {
     const [run] = await runProspecting(profile.id, { db, adapters: { openstreetmap: osmFixture() }, googleDetails: details });
     expect(run).toMatchObject({ created: 0, duplicates: 1, errors: 0 }); expect(details).toHaveBeenCalled();
     const row = await db.company.findUniqueOrThrow({ where: { id: company.id }, include: { sourceIdentities: true } });
-    expect(row).toMatchObject({ acceptanceStatus: 'ACCEPTED', name: 'Taller Común S.L.', website: 'https://taller.example.test/' });
+    expect(row).toMatchObject({ acceptanceStatus: 'PENDING', name: 'Taller Común S.L.', website: 'https://taller.example.test/' });
     expect(row.sourceIdentities).toHaveLength(2); expect(JSON.stringify(row)).not.toContain('Nombre Google no almacenable');
   });
   it('aceptar Google sólo guarda los campos revisados y su procedencia web propia/manual', async () => {
@@ -455,7 +456,7 @@ describe.runIf(enabled)('integración sobre base aislada', () => {
     for (const company of companies) {
       expect(company.name).toContain('[SIMULADA]'); expect(company.fictional).toBe(true);
       expect(company.pipelineStage).toBe('DETECTED'); expect(company.priority).toBeNull();
-      expect(company.detectedAt).not.toBeNull(); expect(company.researchQueuedAt).not.toBeNull(); expect(company.tasks).toHaveLength(0);
+      expect(company.detectedAt).not.toBeNull(); expect(company.researchQueuedAt).toBeNull(); expect(company.acceptanceStatus).toBe('PENDING'); expect(company.tasks).toHaveLength(0);
       expect(company.contacts[0]).toMatchObject({ fullName: 'Contacto general', legalBasis: 'LEGITIMATE_INTEREST', email: null, verified: false });
     }
     const [second] = await runProspecting(profile.id, { db });
@@ -484,7 +485,7 @@ describe.runIf(enabled)('integración sobre base aislada', () => {
   it('La Calandina ya sembrada se registra como duplicada sin crear empresa', async () => {
     const profile = await prospectingProfile(1);
     const [candidate] = await sourceAdapter('mock').search(profile);
-    Object.assign(candidate, { name: 'LA CALANDINA Sociedad Cooperativa', city: 'Calanda', website: null });
+    Object.assign(candidate, { name: 'LA CALANDINA Sociedad Cooperativa', city: 'Calanda', website: null, corporatePhone: '978123456' });
     const before = await db.company.count();
     const [run] = await runProspecting(profile.id, { db, adapter: { id: 'mock', search: async () => [candidate] } });
     expect(run).toMatchObject({ created: 0, duplicates: 1, errors: 0 });
@@ -507,6 +508,33 @@ describe.runIf(enabled)('integración sobre base aislada', () => {
     expect(JSON.stringify(afterRender)).not.toContain(candidate.name);
 
     expect(JSON.stringify(run)).not.toContain(candidate.name); expect(JSON.stringify(run)).not.toContain(candidate.website!);
+  });
+  it('el máximo cuenta solo nuevas verificadas y guarda rechazos Google sin contenido', async () => {
+    const profile = await prospectingProfile(1);
+    const candidates: CandidateCompany[] = ['cerrada', 'sin-web', 'confirmada', 'sobrante'].map((kind, index) => ({ name: `Dato privado Google ${kind}`, city: 'Alcañiz', province: 'Teruel', country: 'ES', website: kind === 'sin-web' ? null : `https://${kind}.invalid`, corporatePhone: `97871000${index}`, address: 'Dirección privada Google', category: '', source: 'google-places', sourceRef: `quota-${kind}`, sourceUrl: null, simulated: false, businessStatus: kind === 'cerrada' ? 'CLOSED_TEMPORARILY' : 'OPERATIONAL' }));
+    const [run] = await runProspecting(profile.id, { db, adapter: { id: 'google-places', search: async () => candidates } });
+    expect(run).toMatchObject({ candidates: 3, created: 2, errors: 0 });
+    const rows = await db.company.findMany({ where: { discoveryRunId: run.id } });
+    expect(rows.filter(row => row.verificationStatus === 'VERIFIED')).toHaveLength(1);
+    expect(rows.filter(row => row.verificationStatus === 'DOUBTFUL')).toHaveLength(1);
+    expect(JSON.stringify({ run, rows })).not.toMatch(/Dato privado|Dirección privada|97871000|CLOSED_TEMPORARILY|https:\/\/confirmada/);
+    const result = await rescueRejected(db, run.id, 0);
+    expect(result.outcome).toBe('CREATED');
+    const rescued = await db.company.findUniqueOrThrow({ where: { id: result.companyId } });
+    expect(rescued).toMatchObject({ verificationStatus: 'DOUBTFUL', acceptanceStatus: 'PENDING', verificationReasons: ['RESCATE_MANUAL'], website: null, phone: null });
+    expect((await rescueRejected(db, run.id, 0).catch(() => null))).toBeNull();
+  });
+  it('acota evaluación a 5 × N cuando solo hay dudosas', async () => {
+    const profile = await prospectingProfile(1);
+    const candidates: CandidateCompany[] = Array.from({ length: 10 }, (_, index) => ({ name: `Empresa dudosa ${index}`, city: 'Alcañiz', province: 'Teruel', country: 'ES', website: null, corporatePhone: `97872000${index}`, address: null, category: '', source: 'google-places', sourceRef: `limit-${index}`, sourceUrl: null, simulated: false }));
+    const [run] = await runProspecting(profile.id, { db, adapter: { id: 'google-places', search: async () => candidates } });
+    expect(run.candidates).toBe(5); expect(run.created).toBe(5);
+    expect(await db.company.count({ where: { discoveryRunId: run.id, verificationStatus: 'VERIFIED' } })).toBe(0);
+  });
+  it('el presupuesto global detiene fuentes que ignoran la señal', async () => {
+    const profile = await prospectingProfile(1);
+    const [run] = await runProspecting(profile.id, { db, runBudgetMs: 5, adapter: { id: 'google-places', search: () => new Promise(() => {}) } });
+    expect(run.candidates).toBe(0); expect(run.created).toBe(0); expect(run.errors).toBeGreaterThan(0);
   });
   it('un perfil inactivo no ejecuta adaptadores', async () => {
     const profile = await prospectingProfile(1); await db.searchProfile.update({ where: { id: profile.id }, data: { active: false } });

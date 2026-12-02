@@ -81,7 +81,7 @@ export class RuesAdapter implements SourceAdapter {
   readonly id = 'rues' as const;
   constructor(private readonly dependencies: Dependencies = {}) {}
 
-  private async page(where: string, offset: number) {
+  private async page(where: string, offset: number, signal?: AbortSignal) {
     const params = new URLSearchParams({
       $select: 'codigo_camara,camara_comercio,matricula,razon_social,nit,numero_identificacion,digito_verificacion,cod_ciiu_act_econ_pri,ultimo_ano_renovado',
       $where: where, $order: 'ultimo_ano_renovado DESC, fecha_renovacion DESC, matricula', $limit: String(PAGE_SIZE), $offset: String(offset),
@@ -90,7 +90,7 @@ export class RuesAdapter implements SourceAdapter {
     let response: Response;
     try {
       response = await (this.dependencies.fetcher ?? fetch)(`${DATASET_URL}?${params}`, {
-        cache: 'no-store', signal: AbortSignal.timeout(60_000), headers: { accept: 'application/json', ...(token ? { 'x-app-token': token } : {}) },
+        cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000), headers: { accept: 'application/json', ...(token ? { 'x-app-token': token } : {}) },
       });
     } catch { throw new SourceError('RUES_NETWORK_ERROR'); }
     if (!response.ok) { await response.body?.cancel(); throw new SourceError(`RUES_HTTP_${response.status}`); }
@@ -120,7 +120,7 @@ export class RuesAdapter implements SourceAdapter {
     const maxPages = Math.max(1, Math.min(10, this.dependencies.maxPages ?? 5));
     const found: CandidateCompany[] = [];
     for (let page = 0; page < maxPages && found.length < criteria.maxResults; page++) {
-      const rows = await this.page(where, page * PAGE_SIZE);
+      const rows = await this.page(where, page * PAGE_SIZE, criteria.signal);
       for (const raw of rows) {
         const row = rowSchema.safeParse(raw);
         if (!row.success) continue;

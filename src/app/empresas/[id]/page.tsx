@@ -1,3 +1,5 @@
+import { VerificationBadge } from '@/app/verification-badge';
+import { verificationText } from '@/lib/prospecting/verification';
 import { CompletionFocus } from './complete-web-focus';
 import { CompanyName } from '@/app/company-name';
 import { liveCompanyNames } from '@/lib/prospecting/live-names';
@@ -75,18 +77,21 @@ export default async function CompanyDetail({ params, searchParams }: { params: 
     prisma.auditLog.findFirst({ where: { entityType: 'Company', entityId: company.id, action: { in: ['SCRIPT_GENERATED', 'SCRIPT_GENERATION_FAILED'] } }, orderBy: { createdAt: 'desc' }, select: { action: true, createdAt: true } }),
     prisma.auditLog.findFirst({ where: { entityType: 'Company', entityId: company.id, action: { in: ['RESEARCH_DONE', 'RESEARCH_FAILED'] } }, orderBy: { createdAt: 'desc' }, select: { action: true, createdAt: true } }),
   ]);
+  const verifying = isCompanyJobRunning('verification', company.id);
   const scriptState = companyJobState('script', isCompanyJobRunning('script', company.id), company.scripts[0]?.createdAt, scriptResult);
   const researchState = companyJobState('research', isCompanyJobRunning('research', company.id), latest?.createdAt, researchResult);
   const actionForm = (action: string, label: string) => <form action={companyAction}><input type="hidden" name="companyId" value={company.id}/><SubmitButton name="action" value={action} disabled={!canEdit || company.acceptanceStatus !== 'ACCEPTED' || (action === 'research' && researchState === 'running')} {...pendingFor[action]}>{label}</SubmitButton></form>;
   return <main className="mx-auto max-w-5xl space-y-5 p-3 [overflow-wrap:anywhere] sm:p-5">
     {searchParams.ok === 'datos-completados' && <CompletionFocus/>}
-    <JobRefresh active={scriptState === 'running' || researchState === 'running'}/>
+    <JobRefresh active={verifying || scriptState === 'running' || researchState === 'running'}/>
     {scriptState === 'running' && <p role="status">Generando guion con IA… suele tardar uno o dos minutos. Puedes seguir trabajando; esta página se actualiza sola.</p>}
     {researchState === 'running' && <p role="status">Investigando… suele tardar uno o dos minutos. Puedes seguir trabajando; esta página se actualiza sola.</p>}
     {scriptState === 'ready' && <p role="status">Guion nuevo listo: revísalo y apruébalo.</p>}
     {researchState === 'ready' && <p role="status">Investigación lista.</p>}
     {(scriptState === 'failed' || researchState === 'failed') && <p role="alert">No se pudo completar la operación. Comprueba la configuración o vuelve a intentarlo. La ejecución de IA queda registrada sin datos personales.</p>}
+    {verifying && <p role="status">Verificando datos… La página se actualiza sola.</p>}
     <h1 className="page-title break-words"><CompanyName company={company} names={liveNames}/></h1>
+    <section aria-label="Verificación" className="card p-4"><VerificationBadge company={company}/><p>{verificationText(company.verificationReasons)}</p>{company.verifiedAt && <p>Comprobación: {company.verifiedAt.toLocaleString('es-ES')}</p>}<form action={companyAction}><input type="hidden" name="companyId" value={company.id}/><SubmitButton name="action" value="verify" disabled={!canEdit || verifying} pendingText="Verificando…">Verificar datos</SubmitButton></form></section>
     <section aria-label="Estado de contacto" className="card p-4"><ContactBadge status={contact} detail/></section>
     {notices.length > 0 && <section aria-label="Avisos de seguimiento" className="rounded-xl border border-amber-200 bg-amber-50 p-4"><h2 className="font-semibold">Guía del día</h2><ul>{notices.map(item => <li key={`${item.id}-${item.title}`}>{item.title} · {item.reason}</li>)}</ul><Link className="underline" href="/mi-dia">Gestionar en Mi día</Link></section>}
     <p>Revisión: {company.acceptanceStatus === 'PENDING' ? 'Pendiente de aceptar' : company.acceptanceStatus === 'DISCARDED' ? 'Descartada' : 'Lista para trabajar'}</p>

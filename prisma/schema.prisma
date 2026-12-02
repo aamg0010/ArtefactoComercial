@@ -61,6 +61,13 @@ enum ScriptStatus {
   BORRADOR
   APPROVED
 }
+enum CompanyVerificationStatus {
+  VERIFIED
+  DOUBTFUL
+  REJECTED
+  UNCHECKED
+}
+
 enum CompanyAcceptanceStatus {
   PENDING
   ACCEPTED
@@ -174,6 +181,9 @@ model Company {
   discoveryRunId String?
   discoveryRun SourceRun? @relation(fields: [discoveryRunId], references: [id], onDelete: SetNull)
   sourceIdentities CompanySource[]
+  verificationStatus CompanyVerificationStatus @default(UNCHECKED)
+  verificationReasons Json @default("[]")
+  verifiedAt DateTime?
   acceptanceStatus CompanyAcceptanceStatus @default(ACCEPTED)
   evidence CompanyEvidence[]
   trygestionEmpresaId String? @unique

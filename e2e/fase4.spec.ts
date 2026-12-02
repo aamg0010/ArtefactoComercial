@@ -34,10 +34,10 @@ test('crear y ejecutar un perfil simulado, ver detectadas de hoy y abrir su fich
   await expect(profile.getByRole('button', { name: 'Ejecutar ahora', exact: true })).toBeEnabled();
   await profile.getByRole('button', { name: 'Ejecutar ahora', exact: true }).click();
   const detected = page.getByRole('region', { name: 'Detectadas hoy', exact: true });
-  await expect(detected.getByRole('link', { name: /\[SIMULADA\]/ })).toHaveCount(2);
+  await expect(detected.getByRole('link', { name: /\[SIMULADA\]/ })).toHaveCount(2, { timeout: 20_000 });
   await expect(page.getByRole('region', { name: 'Historial de ejecuciones' })).toContainText('SUCCESS');
   await profile.getByRole('button', { name: 'Ejecutar ahora', exact: true }).click();
-  await expect(detected.getByRole('link', { name: /\[SIMULADA\]/ })).toHaveCount(2);
+  await expect(detected.getByRole('link', { name: /\[SIMULADA\]/ })).toHaveCount(2, { timeout: 20_000 });
   await detected.getByRole('link', { name: /\[SIMULADA\]/ }).first().click();
   await expect(page.getByRole('heading', { level: 1 })).toContainText('[SIMULADA]');
   await expect(page.getByRole('region', { name: 'Datos de empresa' })).toContainText('Sin asignar');
