@@ -39,6 +39,13 @@ area(area.province)["boundary"="administrative"]["admin_level"="${country === 'E
 
 // Shared across adapters/profiles in this Node process, including retries.
 export interface RequestGate { run<T>(request: () => Promise<T>): Promise<T> }
+export function osmClosed(tags: Record<string, string>, now = new Date()) {
+  return Object.keys(tags).some(key => /^(disused|abandoned|was|demolished|removed|razed):/.test(key))
+    || ['disused', 'abandoned', 'demolished', 'closed'].some(key => ['yes', 'true', '1'].includes(tags[key]))
+    || ['vacant', 'closed', 'disused', 'abandoned', 'no'].includes(tags.shop)
+    || Boolean(tags.end_date && /^\d{4}(?:-\d{2})?(?:-\d{2})?$/.test(tags.end_date) && new Date(tags.end_date).getTime() < now.getTime());
+}
+
 export class OverpassGate implements RequestGate {
   private tail: Promise<unknown> = Promise.resolve();
   private lastEnd: number | null = null;
@@ -92,10 +99,11 @@ export class OpenStreetMapAdapter implements SourceAdapter {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const response = await (this.dependencies.gate ?? sharedGate).run(async () => {
+            criteria.signal?.throwIfAborted();
             // Cada reintento usa el siguiente servidor de la lista: el público principal se satura a menudo (502/504).
             const endpoints = this.dependencies.url ? [this.dependencies.url] : overpassEndpoints();
             const raw = await (this.dependencies.fetcher ?? fetch)(endpoints[attempt % endpoints.length], {
-            method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(60_000),
+            method: 'POST', cache: 'no-store', signal: criteria.signal ? AbortSignal.any([criteria.signal, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000),
             headers: { 'content-type': 'application/x-www-form-urlencoded', 'User-Agent': 'try-comercial-bot (+contacto en README)', accept: 'application/json' },
             body: new URLSearchParams({ data: query }).toString(),
             });
@@ -119,7 +127,7 @@ export class OpenStreetMapAdapter implements SourceAdapter {
         const tags = item.tags; const ref = `${item.type}/${item.id}`;
         if (!tags?.name?.trim() || ids.has(ref)) continue;
         const email = [tags.email, tags['contact:email']].flatMap(value => value?.split(/[;,]/) ?? []).map(corporateEmail).find(Boolean) ?? null;
-        const candidate = candidateSchema.safeParse({ name: tags.name, city, province, country: criteria.country,
+        const candidate = candidateSchema.safeParse({ closureReasons: osmClosed(tags) ? ['CIERRE_OSM'] : [], name: tags.name, city, province, country: criteria.country,
           address: [tags['addr:street'], tags['addr:housenumber'], tags['addr:postcode']].filter(Boolean).join(' ') || null,
           website: website(tags.website ?? tags['contact:website']), corporatePhone: businessPhone(tags.phone ?? tags['contact:phone']), corporateEmail: email,
           category: tags.office ?? tags.craft ?? tags.shop ?? tags.industrial ?? tags.amenity ?? tags.landuse ?? criteria.keywords[0],

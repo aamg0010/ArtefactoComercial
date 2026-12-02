@@ -12,6 +12,8 @@ export default defineConfig({
   reporter: [['list'], ['html', { open: 'never' }]],
   use: {
     baseURL: 'http://localhost:3100',
+    // Browser fixtures may only reach local test doubles; external DNS never resolves.
+    launchOptions: { args: ['--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1'] },
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
   },

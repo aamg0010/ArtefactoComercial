@@ -1,3 +1,6 @@
+import { readRejectedSources, rejectedMatchSchema } from './rejected';
+import { verifyCandidate, discoveryRejection, verificationLimits, type Verdict } from './verification';
+import { withinBudget } from '../research/budget';
 import { enqueueCompany } from '../trygestion/outbox';
 import { Prisma, PrismaClient, type SearchProfile } from '@prisma/client';
 import { z } from 'zod';
@@ -38,11 +41,11 @@ function companyData(candidate: CandidateCompany, profile: SearchProfile) {
     sector: google ? profile.keywords.join(', ') : candidate.category,
     fictional: candidate.simulated, source: (google ? 'GOOGLE_PLACES' : candidate.source === 'csv' ? 'CSV' : 'OTHER') as 'GOOGLE_PLACES' | 'CSV' | 'OTHER',
     sourceDetail: `${candidate.source}: ${candidate.sourceRef}${candidate.source === 'openstreetmap' ? ` · ${osmAttribution}` : ''}`,
-    acceptanceStatus: google ? 'PENDING' as const : 'ACCEPTED' as const,
-    researchQueuedAt: google ? null : new Date(),
+    acceptanceStatus: 'PENDING' as const,
+    researchQueuedAt: null,
   };
 }
-async function ingest(db: PrismaClient, profile: SearchProfile, runId: string, candidate: CandidateCompany, liveGoogle: Map<string, CandidateCompany>, mayCreate: boolean) {
+export async function ingest(db: PrismaClient, profile: SearchProfile, runId: string, candidate: CandidateCompany, liveGoogle: Map<string, CandidateCompany>, mayCreate: boolean, verification: Verdict) {
   return db.$transaction(async tx => {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(48104)`;
     const where = { source_sourceRef: { source: candidate.source, sourceRef: candidate.sourceRef } };
@@ -73,17 +76,20 @@ async function ingest(db: PrismaClient, profile: SearchProfile, runId: string, c
         }
       }
       if (existing.acceptanceStatus === 'PENDING' && candidate.source !== 'google-places' && !candidate.simulated) {
-        await tx.company.update({ where: { id: existing.id }, data: companyData(candidate, profile) });
+        await tx.company.update({ where: { id: existing.id }, data: { ...companyData(candidate, profile), ...verification } });
         const contact = { phone: candidate.corporatePhone, email: candidate.corporateEmail, source: candidate.source === 'csv' ? 'CSV' as const : 'OTHER' as const, verified: false, sourceDetail: candidate.attribution ?? 'Datos corporativos de lista propia' };
         const updated = await tx.contact.updateMany({ where: { companyId: existing.id, fullName: 'Contacto general' }, data: contact });
         if (!updated.count) await tx.contact.create({ data: { companyId: existing.id, fullName: 'Contacto general', ...contact, legalBasis: 'LEGITIMATE_INTEREST', consentStatus: 'PENDING' } });
+      }
+      if (existing.acceptanceStatus === 'PENDING' && (existing.verificationStatus === 'UNCHECKED' || verification.verificationStatus === 'VERIFIED')) {
+        await tx.company.update({ where: { id: existing.id }, data: verification });
       }
       await tx.companySource.upsert({ where, update: { companyId: existing.id, ...sourceData }, create: { source: candidate.source, sourceRef: candidate.sourceRef, companyId: existing.id, ...sourceData } });
       await enqueueCompany(tx, existing.id);
       return { outcome: 'DUPLICATE', reason, sourceRef: candidate.sourceRef, companyId: existing.id };
     }
     if (!mayCreate) return { outcome: 'LIMIT', sourceRef: candidate.sourceRef };
-    const data = companyData(candidate, profile);
+    const data = { ...companyData(candidate, profile), ...verification };
     const company = await tx.company.create({ data: { ...data, pipelineStage: 'DETECTED', priority: null, detectedAt: new Date(), discoveryRunId: runId,
       contacts: { create: { fullName: 'Contacto general', phone: data.phone, email: data.email, source: data.source, verified: false, legalBasis: 'LEGITIMATE_INTEREST', consentStatus: 'PENDING', sourceDetail: `interés legítimo B2B sobre datos corporativos públicos (revisar)${candidate.attribution ? ` · ${candidate.attribution}` : ''}` } },
     } });
@@ -97,6 +103,7 @@ async function ingest(db: PrismaClient, profile: SearchProfile, runId: string, c
 
 type Options = {
   db?: PrismaClient; adapter?: SourceAdapter; adapters?: Partial<Record<typeof sourceNames[number], SourceAdapter>>;
+  crawl?: typeof import('../research/crawler').crawlCompanyWebsite; signal?: AbortSignal; runBudgetMs?: number;
   googleDetails?: (id: string, country: 'ES' | 'CO') => Promise<CandidateCompany | null>;
 };
 export async function runProspecting(profileId?: string, options: Options = {}) {
@@ -107,6 +114,8 @@ export async function runProspecting(profileId?: string, options: Options = {}) 
     const profiles = await db.searchProfile.findMany({ where: { active: true, ...(profileId ? { id: profileId } : {}) }, orderBy: { id: 'asc' } });
     const completed = [];
     for (const profile of profiles) {
+      const deadline = Date.now() + Math.min(options.runBudgetMs ?? verificationLimits.runMs, verificationLimits.runMs);
+      const cap = Math.min(1000, Math.max(1, profile.maxResults) * verificationLimits.candidateMultiplier);
       const queries: string[] = []; const matches: object[] = []; const errors: string[] = [];
       let adapters: SourceAdapter[];
       try {
@@ -115,11 +124,12 @@ export async function runProspecting(profileId?: string, options: Options = {}) 
         })).values()];
       } catch { adapters = [{ id: 'google-places', search: async () => { throw new SourceError('SOURCE_CONFIGURATION_INVALID'); } }]; }
       const run = await db.sourceRun.create({ data: { profileId: profile.id, source: adapters.map(adapter => adapter.id).join(' + '), queries: [], matches: [], errorCodes: [] } });
-      const candidates: CandidateCompany[] = []; let created = 0; let duplicates = 0; let suppressed = 0;
+      const candidates: CandidateCompany[] = []; let created = 0; let duplicates = 0; let suppressed = 0; let verified = 0; let evaluated = 0;
       for (const adapter of adapters) {
         try {
-          const found = await adapter.search({ ...profile, maxResults: Math.min(200, Math.max(1, profile.maxResults)), csvCandidates: profile.csvCandidates, onQuery: query => queries.push(`${adapter.id}: ${query}`) });
-          for (const raw of found.slice(0, profile.maxResults)) {
+          if (Date.now() >= deadline || options.signal?.aborted) break;
+          const found = await withinBudget(signal => adapter.search({ ...profile, signal: options.signal ? AbortSignal.any([signal, options.signal]) : signal, maxResults: cap, csvCandidates: profile.csvCandidates, onQuery: query => queries.push(`${adapter.id}: ${query}`) }), Math.min(60_000, deadline - Date.now()));
+          for (const raw of found.slice(0, cap)) {
             const candidate = candidateSchema.parse(raw); candidates.push(candidate);
             if (candidate.source === 'google-places') liveGoogle.set(candidate.sourceRef, candidate);
           }
@@ -128,25 +138,59 @@ export async function runProspecting(profileId?: string, options: Options = {}) 
       // Read missing Google-only identities live, outside every SQL transaction.
       if (candidates.some(candidate => candidate.source !== 'google-places')) {
         const pending = await db.companySource.findMany({ where: { source: 'google-places', company: { acceptanceStatus: { not: 'ACCEPTED' } } }, include: { company: { select: { country: true } } } });
-        for (const identity of pending) if (!liveGoogle.has(identity.sourceRef) && identity.company) {
+        for (const identity of pending.slice(0, 20)) if (Date.now() < deadline && !options.signal?.aborted && !liveGoogle.has(identity.sourceRef) && identity.company) {
           try {
             const read = options.googleDetails ?? (async (id: string, country: 'ES' | 'CO') => process.env.GOOGLE_PLACES_API_KEY?.trim() ? new GooglePlacesAdapter(process.env.GOOGLE_PLACES_API_KEY).details(id, country) : null);
-            const result = await read(identity.sourceRef, identity.company.country); if (result) liveGoogle.set(identity.sourceRef, result);
+            const result = await withinBudget(() => read(identity.sourceRef, identity.company!.country), Math.min(8_000, deadline - Date.now())); if (result) liveGoogle.set(identity.sourceRef, result);
           } catch { errors.push('GOOGLE_LIVE_DEDUP_UNAVAILABLE'); }
         }
       }
       // Independently licensed sources first; Google's transient metadata can
       // still match them regardless of the order selected in the profile.
-      candidates.sort((a, b) => Number(a.source === 'google-places') - Number(b.source === 'google-places'));
+      const sourceOrder = (candidate: CandidateCompany) => candidate.source === 'google-places' ? 1 : discoveryRejection(candidate) ? 2 : 0;
+      candidates.sort((a, b) => sourceOrder(a) - sourceOrder(b));
+      const seen = new Set<string>();
       for (const candidate of candidates) {
+        if (evaluated >= cap || verified >= profile.maxResults || Date.now() >= deadline || options.signal?.aborted) break;
+        const key = `${candidate.source}:${candidate.sourceRef}`; if (seen.has(key)) continue; seen.add(key);
+        evaluated++;
         try {
-          const result = await ingest(db, profile, run.id, candidate, liveGoogle, created < profile.maxResults);
-          matches.push({ ...result, source: candidate.source });
+          const verification = discoveryRejection(candidate) ?? await verifyCandidate(candidate, { peers: candidates, crawl: options.crawl, signal: options.signal, budgetMs: deadline - Date.now() });
+          if (verification.verificationStatus === 'REJECTED') {
+            matches.push({ outcome: 'REJECTED', source: candidate.source, sourceRef: candidate.sourceRef, verificationStatus: verification.verificationStatus, verificationReasons: verification.verificationReasons, ...(candidate.source !== 'google-places' ? { candidate } : {}) });
+            continue;
+          }
+          const result = await ingest(db, profile, run.id, candidate, liveGoogle, true, verification);
+          matches.push({ ...result, source: candidate.source, verificationStatus: verification.verificationStatus, verificationReasons: verification.verificationReasons });
+          if (verification.verificationStatus === 'VERIFIED' && result.outcome === 'CREATED') verified++;
           if (result.outcome === 'CREATED') created++; else if (result.outcome === 'DUPLICATE') duplicates++; else if (result.outcome === 'SUPPRESSED') suppressed++;
         } catch (error) { errors.push(error instanceof Prisma.PrismaClientKnownRequestError ? `CANDIDATE_${error.code}` : 'CANDIDATE_PROCESSING_ERROR'); }
       }
-      completed.push(await db.sourceRun.update({ where: { id: run.id }, data: { finishedAt: new Date(), status: errors.length ? created || duplicates || suppressed ? 'PARTIAL' : 'ERROR' : 'SUCCESS', queries: json(queries), matches: json(matches), errorCodes: json(errors), errors: errors.length, candidates: candidates.length, created, duplicates, suppressed } }));
+      if (verified < profile.maxResults && (evaluated >= cap || Date.now() >= deadline || options.signal?.aborted)) errors.push(evaluated >= cap ? 'CANDIDATE_LIMIT' : 'RUN_TIME_LIMIT');
+      completed.push(await db.sourceRun.update({ where: { id: run.id }, data: { finishedAt: new Date(), status: errors.length ? evaluated ? 'PARTIAL' : 'ERROR' : 'SUCCESS', queries: json(queries), matches: json(matches), errorCodes: json(errors), errors: errors.length, candidates: evaluated, created, duplicates, suppressed } }));
     }
     return completed;
   } finally { if (!options.db) await db.$disconnect(); }
+}
+
+/** The stored reference is authoritative; a browser cannot supply Google fields. */
+export async function rescueRejected(db: PrismaClient, runId: string, index: number) {
+  z.string().min(1).max(191).regex(/^[\w-]+$/).parse(runId);
+  z.number().int().min(0).max(999).parse(index);
+  const run = await db.sourceRun.findUniqueOrThrow({ where: { id: runId }, include: { profile: true } });
+  const matches = z.array(rejectedMatchSchema.passthrough()).parse(run.matches);
+  const match = matches[index]; if (!match || match.outcome !== 'REJECTED') throw new Error('REJECTED_NOT_FOUND');
+  const fresh = match.source === 'google-places' || match.candidate ? new Map<string, CandidateCompany>() : await readRejectedSources(run.profile, [match], { db, budgetMs: 8_000 });
+  const candidate = match.source === 'google-places' ? candidateSchema.parse({ name: 'Referencia de Google', city: CITY_PENDING, province: '', country: run.profile.country,
+    address: null, website: null, corporatePhone: null, category: '', source: 'google-places', sourceRef: match.sourceRef, sourceUrl: null }) : candidateSchema.parse(match.candidate ?? fresh.get(`${match.source}:${match.sourceRef}`));
+  const result = await ingest(db, run.profile, run.id, candidate, new Map(), true, { verificationStatus: 'DOUBTFUL', verificationReasons: ['RESCATE_MANUAL'], verifiedAt: new Date() });
+  // Duplicate/suppressed identities retain their existing verdict and exclusion.
+  await db.$transaction(async tx => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(48104)`;
+    const latest = await tx.sourceRun.findUniqueOrThrow({ where: { id: runId } });
+    const current = z.array(rejectedMatchSchema.passthrough()).parse(latest.matches);
+    current[index] = { ...current[index], outcome: result.outcome === 'SUPPRESSED' ? 'REJECTED' : 'RESCUED', ...('companyId' in result ? { companyId: result.companyId } : {}) };
+    await tx.sourceRun.update({ where: { id: runId }, data: { matches: json(current) } });
+  });
+  return result;
 }

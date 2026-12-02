@@ -41,12 +41,12 @@ export class EinformaAdapter implements SourceAdapter {
   private get base() { return this.dependencies.baseUrl ?? BASE_URL; }
   private now() { return (this.dependencies.now ?? Date.now)(); }
 
-  private async accessToken(force = false) {
+  private async accessToken(force = false, signal?: AbortSignal) {
     if (!force && this.token && this.token.expiresAt > this.now()) return this.token.value;
     let response: Response;
     try {
       response = await (this.dependencies.fetcher ?? fetch)(`${this.base}/oauth/token`, {
-        method: 'POST', cache: 'no-store', signal: AbortSignal.timeout(20_000),
+        method: 'POST', cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
         headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
         body: new URLSearchParams({ client_id: this.credentials.clientId, client_secret: this.credentials.clientSecret, grant_type: 'client_credentials', scope: 'buscar:consultar:empresas' }).toString(),
       });
@@ -59,13 +59,13 @@ export class EinformaAdapter implements SourceAdapter {
     return this.token.value;
   }
 
-  private async get(path: string): Promise<unknown> {
+  private async get(path: string, signal?: AbortSignal): Promise<unknown> {
     for (let attempt = 0; attempt < 2; attempt++) {
       let response: Response;
       try {
         response = await (this.dependencies.fetcher ?? fetch)(`${this.base}${path}`, {
-          cache: 'no-store', signal: AbortSignal.timeout(25_000),
-          headers: { authorization: `Bearer ${await this.accessToken(attempt > 0)}`, accept: 'application/json' },
+          cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(25_000)]) : AbortSignal.timeout(25_000),
+          headers: { authorization: `Bearer ${await this.accessToken(attempt > 0, signal)}`, accept: 'application/json' },
         });
       } catch (error) { if (error instanceof SourceError) throw error; throw new SourceError('EINFORMA_NETWORK_ERROR'); }
       if (response.status === 401 && attempt === 0) { await response.body?.cancel(); continue; }
@@ -88,7 +88,7 @@ export class EinformaAdapter implements SourceAdapter {
       if (found.length >= criteria.maxResults) break;
       criteria.onQuery?.(`eInforma: «${keyword}» en ${criteria.provinces.join(', ')}`);
       for (let page = 0; page < maxPages && found.length < criteria.maxResults; page++) {
-        const parsed = searchSchema.safeParse(await this.get(`/companies?${new URLSearchParams({ companySearch: keyword, rows: String(PAGE_SIZE), start: String(page * PAGE_SIZE) })}`));
+        const parsed = searchSchema.safeParse(await this.get(`/companies?${new URLSearchParams({ companySearch: keyword, rows: String(PAGE_SIZE), start: String(page * PAGE_SIZE) })}`, criteria.signal));
         if (!parsed.success) throw new SourceError('EINFORMA_RESPONSE_INVALID');
         const rows = parsed.data.empresa === undefined ? [] : Array.isArray(parsed.data.empresa) ? parsed.data.empresa : [parsed.data.empresa];
         for (const raw of rows) {

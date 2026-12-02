@@ -1,4 +1,5 @@
 'use server';
+import { verifyExistingCompany } from '@/lib/prospecting/verification';
 import { startCompanyJob } from '@/lib/jobs/company-jobs';
 import { ContactBarrierError } from '@/lib/contact-status';
 import { enforceContactBarrier } from '@/lib/contact-status-service';
@@ -14,12 +15,16 @@ export async function companyAction(form: FormData) {
   const session = await auth();
   if (!session?.user?.id || session.user.role === 'DIRECTOR') throw new Error('No autorizado');
   const companyId = z.string().trim().min(1).max(191).regex(/^[\w-]+$/).parse(form.get('companyId'));
-  const action = z.enum(['research', 'priority', 'generate', 'approve', 'accept', 'discard', 'update-emails']).parse(form.get('action'));
+  const action = z.enum(['research', 'priority', 'generate', 'approve', 'accept', 'discard', 'update-emails', 'verify']).parse(form.get('action'));
   let targetId = companyId;
   let jobMessage = '';
   let failed = false;
   let errorCode = '1';
   try {
+    if (action === 'verify') {
+      startCompanyJob('verification', companyId, session.user.id, async signal => { await verifyExistingCompany(prisma, companyId, { signal }); return { version: 1 }; });
+      jobMessage = 'verificando';
+    }
     if (action === 'accept') targetId = await acceptCompany(prisma, companyId, { name: form.get('name'), city: form.get('city'), website: form.get('website'), phone: form.get('phone'), email: form.get('email'), confirmed: form.get('confirmed') === 'on' }, session.user.id, verifyProposal(String(form.get('proof') ?? ''), companyId));
     if (action === 'discard') await discardCompany(prisma, companyId, session.user.id);
     if (action === 'research' || action === 'generate') {

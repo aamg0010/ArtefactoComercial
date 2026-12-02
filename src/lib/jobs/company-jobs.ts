@@ -1,7 +1,7 @@
 import { prisma } from '../prisma';
 
-export type CompanyJobType = 'research' | 'script';
-const actions = { script: ['SCRIPT_GENERATED', 'SCRIPT_GENERATION_FAILED'], research: ['RESEARCH_DONE', 'RESEARCH_FAILED'] } as const;
+export type CompanyJobType = 'research' | 'script' | 'prospecting' | 'verification' | 'pending-verification';
+const actions = { prospecting: ['PROSPECTING_DONE', 'PROSPECTING_FAILED'], verification: ['VERIFICATION_DONE', 'VERIFICATION_FAILED'], 'pending-verification': ['PENDING_VERIFICATION_DONE', 'PENDING_VERIFICATION_FAILED'], script: ['SCRIPT_GENERATED', 'SCRIPT_GENERATION_FAILED'], research: ['RESEARCH_DONE', 'RESEARCH_FAILED'] } as const;
 type Job = { startedAt: number };
 // Compartido entre los bundles de las acciones y de la página en el único proceso Node.
 const scope = globalThis as typeof globalThis & { companyJobs?: Map<string, Job> };
@@ -34,7 +34,7 @@ export function startCompanyJob(type: CompanyJobType, companyId: string, userId:
       metadata = { errorCode: ['JOB_TIMEOUT', 'VALIDATION_ERROR', 'INVALID_JSON', 'PROVIDER_ERROR'].includes(code) ? code : 'JOB_FAILED' };
     } finally { clearTimeout(timer!); }
     try {
-      await (options.db ?? prisma).auditLog.create({ data: { entityType: 'Company', entityId: companyId, userId, action, metadata: { ...metadata, durationMs: Date.now() - job.startedAt } } });
+      await (options.db ?? prisma).auditLog.create({ data: { entityType: type === 'prospecting' ? 'SearchProfile' : type === 'pending-verification' ? 'VerificationBatch' : 'Company', entityId: companyId, userId, action, metadata: { ...metadata, durationMs: Date.now() - job.startedAt } } });
     } finally { if (jobs.get(key) === job) jobs.delete(key); }
   })().catch(() => { console.error('COMPANY_JOB_AUDIT_FAILED'); });
   return 'started' as const;

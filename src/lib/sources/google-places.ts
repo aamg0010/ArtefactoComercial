@@ -3,9 +3,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { candidateSchema, searchQueries, type CandidateCompany, type SearchCriteria, type SourceAdapter } from './types';
 import { normalizeText } from '../normalization';
 
-export const placesFieldMask = 'places.id,places.displayName,places.addressComponents,places.formattedAddress,places.websiteUri,places.internationalPhoneNumber,places.primaryType,places.attributions,nextPageToken';
+export const placesFieldMask = 'places.businessStatus,places.id,places.displayName,places.addressComponents,places.formattedAddress,places.websiteUri,places.internationalPhoneNumber,places.primaryType,places.attributions,nextPageToken';
 const placeSchema = z.object({
-  id: z.string(), displayName: z.object({ text: z.string() }),
+  businessStatus: z.string().optional(), id: z.string(), displayName: z.object({ text: z.string() }),
   // Google omite a veces `types` (o el texto) en partes de la dirección, p. ej. «S N, Carretera…».
   addressComponents: z.array(z.object({ longText: z.string().default(''), shortText: z.string().optional(), types: z.array(z.string()).default([]) })).optional(),
   formattedAddress: z.string().optional(), websiteUri: z.string().optional(), internationalPhoneNumber: z.string().optional(), primaryType: z.string().optional(),
@@ -21,6 +21,7 @@ export class GooglePlacesAdapter implements SourceAdapter {
   constructor(private readonly key: string, private readonly dependencies: Dependencies = {}) {}
 
   private async request(url: string, body?: object, options: { fieldMask?: string; timeoutMs?: number; signal?: AbortSignal; attempts?: number } = {}) {
+    options.signal?.throwIfAborted();
     for (let attempt = 0; attempt < (options.attempts ?? 3); attempt++) {
       try {
         const response = await (this.dependencies.fetcher ?? fetch)(url, {
@@ -40,6 +41,7 @@ export class GooglePlacesAdapter implements SourceAdapter {
           if (!/^GOOGLE_HTTP_(429|5\d\d)$/.test(error.code) || attempt === (options.attempts ?? 3) - 1) throw error;
         } else if (attempt === (options.attempts ?? 3) - 1) throw new SourceError('GOOGLE_NETWORK_ERROR');
       }
+      options.signal?.throwIfAborted();
       await (this.dependencies.pause ?? wait)(1000 * (attempt + 1));
     }
     throw new SourceError('GOOGLE_REQUEST_FAILED');
@@ -50,7 +52,7 @@ export class GooglePlacesAdapter implements SourceAdapter {
     const detectedCountry = component('country')?.shortText;
     if (detectedCountry !== country) return null;
     const parsed = candidateSchema.safeParse({
-      name: place.displayName.text, city: component('locality')?.longText ?? component('postal_town')?.longText ?? component('administrative_area_level_3')?.longText ?? fallback.city,
+      businessStatus: place.businessStatus, name: place.displayName.text, city: component('locality')?.longText ?? component('postal_town')?.longText ?? component('administrative_area_level_3')?.longText ?? fallback.city,
       province: component(country === 'CO' ? 'administrative_area_level_1' : 'administrative_area_level_2')?.longText ?? fallback.province, country,
       address: place.formattedAddress ?? null, website: place.websiteUri ?? null, corporatePhone: place.internationalPhoneNumber ?? null,
       category: place.primaryType ?? '', source: this.id, sourceRef: place.id,
@@ -74,7 +76,7 @@ export class GooglePlacesAdapter implements SourceAdapter {
         const parsed = responseSchema.safeParse(await this.request('https://places.googleapis.com/v1/places:searchText', {
           textQuery: query.text, languageCode: 'es', regionCode: criteria.country,
           pageSize: Math.min(20, criteria.maxResults - candidates.length), ...(pageToken ? { pageToken } : {}),
-        }));
+        }, { signal: criteria.signal }));
         if (!parsed.success) throw new SourceError('GOOGLE_RESPONSE_INVALID');
         for (const raw of parsed.data.places) {
           const valid = placeSchema.safeParse(raw);

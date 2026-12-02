@@ -86,7 +86,7 @@ export async function acceptCompany(db: PrismaClient, companyId: string, raw: un
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(48104)`;
     const company = await tx.company.findUniqueOrThrow({ where: { id: companyId }, include: { sourceIdentities: true, opportunities: true } });
     if (company.acceptanceStatus === 'ACCEPTED') return company.id;
-    if (company.acceptanceStatus !== 'PENDING' || !company.sourceIdentities.some(item => item.source === 'google-places')) throw new Error('COMPANY_NOT_PENDING');
+    if (company.acceptanceStatus !== 'PENDING') throw new Error('COMPANY_NOT_PENDING');
     if (await isSuppressed(tx, companyId)) throw new Error('COMPANY_SUPPRESSED');
     const phone = businessPhone(input.phone); const email = corporateEmail(input.email);
     if (await candidateSuppressed(tx, { name: input.name, city: input.city, country: company.country, province: company.region ?? '', address: null, website: input.website || null, corporatePhone: phone, category: '', source: 'csv', sourceRef: `manual:${companyId}`, sourceUrl: null, simulated: false })) throw new Error('COMPANY_SUPPRESSED');
